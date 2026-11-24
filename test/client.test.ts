@@ -419,3 +419,166 @@ describe("signal combination", () => {
     }
   });
 });
+
+describe("interceptors", () => {
+  it("lets a request interceptor change the URL and headers", async () => {
+    const api = createApi<TestPaths>({
+      baseUrl: "https://api.example.test",
+      requestInterceptors: [
+        (context) => {
+          context.url = context.url.replace(
+            "api.example.test",
+            "edge.example.test",
+          );
+          const headers = new Headers(context.init.headers);
+          headers.set("x-trace", "1");
+          return { headers };
+        },
+      ],
+    });
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "ok" }));
+
+    await api.fetch("/v1/health", "get");
+
+    expect(lastCall().url).toBe("https://edge.example.test/v1/health");
+    expect(new Headers(lastCall().init.headers).get("x-trace")).toBe("1");
+  });
+
+  it("lets a response interceptor replace the response", async () => {
+    const api = createApi<TestPaths>({
+      responseInterceptors: [
+        () => jsonResponse(200, { status: "intercepted" }),
+      ],
+    });
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "original" }));
+
+    const result = await api.fetch("/v1/health", "get");
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data).toEqual({ status: "intercepted" });
+    }
+  });
+
+  it("runs response interceptors only after the final attempt", async () => {
+    const seen: number[] = [];
+    const api = createApi<TestPaths>({
+      retry: { attempts: 2, baseDelayMs: 0 },
+      responseInterceptors: [
+        ({ response }) => {
+          seen.push(response.status);
+        },
+      ],
+    });
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, {}));
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "ok" }));
+
+    await api.fetch("/v1/health", "get");
+
+    expect(seen).toEqual([200]);
+  });
+});
+
+describe("retry", () => {
+  it("retries a retryable status on a GET", async () => {
+    const api = createApi<TestPaths>({
+      retry: { attempts: 2, baseDelayMs: 0 },
+    });
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, { code: "busy" }));
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "ok" }));
+
+    const result = await api.fetch("/v1/health", "get");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.ok).toBe(true);
+  });
+
+  it("does not retry a POST by default", async () => {
+    const api = createApi<TestPaths>({
+      retry: { attempts: 3, baseDelayMs: 0 },
+    });
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, {}));
+
+    const result = await api.fetch("/v1/items", "post", {
+      headers: { "x-api-key": "key" },
+      body: { name: "Widget", price_cents: 100 },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(false);
+  });
+
+  it("stops after the attempt budget", async () => {
+    const api = createApi<TestPaths>({
+      retry: { attempts: 3, baseDelayMs: 0 },
+    });
+    fetchMock.mockResolvedValue(jsonResponse(503, {}));
+
+    const result = await api.fetch("/v1/health", "get");
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.problem.status).toBe(503);
+  });
+
+  it("retries a network error on a GET", async () => {
+    const api = createApi<TestPaths>({
+      retry: { attempts: 2, baseDelayMs: 0 },
+    });
+    fetchMock.mockRejectedValueOnce(new TypeError("network down"));
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "ok" }));
+
+    const result = await api.fetch("/v1/health", "get");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.ok).toBe(true);
+  });
+
+  it("does not retry a caller abort", async () => {
+    const api = createApi<TestPaths>({
+      retry: { attempts: 3, baseDelayMs: 0 },
+    });
+    const controller = new AbortController();
+    controller.abort();
+    fetchMock.mockRejectedValue(
+      new DOMException("aborted", "AbortError"),
+    );
+
+    const result = await api.fetch("/v1/health", "get", {
+      signal: controller.signal,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    if (!result.ok) expect(result.problem.code).toBe("client_aborted");
+  });
+
+  it("honours Retry-After within the delay cap", async () => {
+    const api = createApi<TestPaths>({
+      retry: { attempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
+    });
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(429, {}, { "retry-after": "5" }),
+    );
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: "ok" }));
+
+    const result = await api.fetch("/v1/health", "get");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects invalid retry options", () => {
+    expect(() => createApi<TestPaths>({ retry: { attempts: 0 } })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      createApi<TestPaths>({ retry: { baseDelayMs: -1 } }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createApi<TestPaths>({ retry: { statuses: [99] } }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createApi<TestPaths>({ retry: { methods: ["get "] } }),
+    ).toThrow(TypeError);
+  });
+});

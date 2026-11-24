@@ -1,7 +1,7 @@
 # openapi-result
 
 A typed OpenAPI client with a Result union and bounded RFC 7807 problem
-normalization. The package has no runtime dependencies.
+normalization. It has no runtime dependencies.
 
 The client turns every HTTP failure, timeout, abort and network error into a
 return value. Invalid caller input, such as a circular JSON body, can still
@@ -68,6 +68,27 @@ method, parameter and response type.
 - A JSON response maps to the declared data type.
 - Any other success body maps to `ArrayBuffer`.
 
+### Combinators
+
+The package exports helpers so callers do not repeat the branch checks:
+
+```ts
+import { isOk, matchResult, unwrapOr } from "openapi-result";
+
+const result = await api.fetch("/v1/items/{id}", "get", {
+  pathParams: { id },
+});
+
+const title = matchResult(result, {
+  ok: (item) => item.name,
+  err: (problem) => problem.title,
+});
+
+const item = unwrapOr(result, fallbackItem);
+```
+
+`isOk` and `isErr` narrow the union. `mapResult` transforms success data and passes failures through. `mapProblem` transforms a failure. `matchResult` folds both branches. `unwrapOr` returns the data or a fallback.
+
 ## The problem contract
 
 `ApiProblem` describes every failure:
@@ -110,13 +131,64 @@ problem carries the HTTP status.
 - A 401 response calls `onUnauthorized(path)`.
 - A timeout value must be an integer from 0 to 2147483647.
 
+## Interceptors
+
+Request interceptors run before every request and can change the URL or the init. A returned init is merged over the current one. Response interceptors run once, after the final retry, and may return a replacement response:
+
+```ts
+const api = createApi<paths>({
+  requestInterceptors: [
+    (request) => {
+      const headers = new Headers(request.init.headers);
+      headers.set("authorization", `Bearer ${token}`);
+      return { headers };
+    },
+  ],
+  responseInterceptors: [
+    ({ response }) => {
+      console.info(response.status);
+    },
+  ],
+});
+```
+
+The client owns the request `signal`; an interceptor cannot replace it.
+
+## Retry
+
+Retries are opt-in and idempotent by default:
+
+```ts
+const api = createApi<paths>({
+  retry: {
+    attempts: 3,
+    baseDelayMs: 100,
+    maxDelayMs: 2000,
+  },
+});
+```
+
+- `attempts` counts the first request. The default is 1, which disables retries.
+- The client retries GET, HEAD, PUT, DELETE and OPTIONS. POST and PATCH are not retried unless you add them to `methods`.
+- The client retries 408, 425, 429, 500, 502, 503 and 504 by default. Change the list with `statuses`.
+- The delay doubles from `baseDelayMs` and stops at `maxDelayMs`.
+- A numeric `Retry-After` header replaces the backoff, capped by `maxDelayMs`.
+- `retryNetworkErrors` defaults to true. `retryTimeouts` defaults to false.
+- A caller abort is never retried.
+- Invalid retry options throw a `TypeError` when you create the client.
+
 ## The type layer
 
 The package exports these types: `PathKey`, `MethodOf`, `OperationOf`,
 `PathParamsOf`, `QueryOf`, `HeaderParamsOf`, `ContentOf`, `JsonBodyOf`,
 `BinaryBodyOf`, `RequiredKeysOf`, `PathInitOf`, `QueryInitOf`, `BodyInitOf`,
-`HeadersInitOf`, `ApiInit`, `ApiArgs`, `DataOf`, `ApiResult`, `ApiClient` and
-`ApiClientOptions`.
+`HeadersInitOf`, `ApiInit`, `ApiArgs`, `DataOf`, `ApiResult`, `ApiSuccess`,
+`ApiFailure`, `ApiClient`, `ApiClientOptions`, `ApiRequestContext`,
+`ApiRequestInterceptor`, `ApiResponseContext`, `ApiResponseInterceptor` and
+`RetryOptions`.
+
+The package exports these functions: `createApi`, `isOk`, `isErr`,
+`mapResult`, `mapProblem`, `matchResult` and `unwrapOr`.
 
 The init argument is optional only when the operation declares no mandatory
 fragment. TypeScript requires each declared path parameter, required query
@@ -159,7 +231,7 @@ npm test
 npm run build
 ```
 
-`npm run typecheck` covers `src/`, `test/` and the config files, including the
+`npm run typecheck` covers `src/`, `test/` and the configuration files, including the
 compile-time assertions in `test/types.ts`. `npm test` runs the Vitest suites for the
 problem, the client and the sync CLI.
 

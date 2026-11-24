@@ -3,6 +3,9 @@ import {
   syntheticProblem,
   type ApiProblem,
 } from "./problem.js";
+import type { ApiResult } from "./result.js";
+
+export * from "./result.js";
 
 /**
  * Union of every path that the `Paths` type declares.
@@ -161,28 +164,64 @@ export type ApiArgs<
   : [init: ApiInit<Paths, P, M>];
 
 /**
- * Response data of an operation, mapped from the success statuses. A status
- * without content maps to `undefined`.
+ * Request data that a request interceptor can inspect and change.
  */
-export type DataOf<Op> = Op extends { responses: infer R }
-  ? {
-      [S in keyof R]: S extends 200 | 201 | 202 | 203 | 204 | 205 | 206 | 304
-        ? R[S] extends { content: infer C }
-          ? C extends { "application/json": infer J }
-            ? J
-            : ArrayBuffer
-          : undefined
-        : never;
-    }[keyof R]
-  : never;
+export interface ApiRequestContext {
+  /** Path of the operation, without the base URL. */
+  path: string;
+  /** Upper-case HTTP method. */
+  method: string;
+  /** Absolute or relative request URL. */
+  url: string;
+  /** Request init passed to `fetch`. */
+  init: RequestInit;
+}
 
 /**
- * Result of an API call. The union never throws for HTTP, timeout, abort or
- * network failures. Failures arrive as an {@link ApiProblem}.
+ * Runs before a request. The interceptor may mutate the context or return a
+ * partial init that the client merges over the current init.
  */
-export type ApiResult<T> =
-  | { ok: true; status: number; data: T; headers: Headers }
-  | { ok: false; problem: ApiProblem; headers: Headers };
+export type ApiRequestInterceptor = (
+  context: ApiRequestContext,
+) => void | RequestInit | Promise<void | RequestInit>;
+
+/**
+ * Response data that a response interceptor can inspect and replace.
+ */
+export interface ApiResponseContext {
+  /** Request that produced the response. */
+  request: ApiRequestContext;
+  /** Response after every retry finished. */
+  response: Response;
+}
+
+/**
+ * Runs after the final response. The interceptor may return a replacement
+ * response.
+ */
+export type ApiResponseInterceptor = (
+  context: ApiResponseContext,
+) => void | Response | Promise<void | Response>;
+
+/**
+ * Retry policy for idempotent requests.
+ */
+export interface RetryOptions {
+  /** Total attempts including the first. Default 1. */
+  attempts?: number;
+  /** First backoff delay in milliseconds. Default 100. */
+  baseDelayMs?: number;
+  /** Upper bound for a backoff delay in milliseconds. Default 30000. */
+  maxDelayMs?: number;
+  /** HTTP statuses that are retried. Default 408, 425, 429, 500, 502, 503 and 504. */
+  statuses?: readonly number[];
+  /** Methods that are retried. Default GET, HEAD, PUT, DELETE and OPTIONS. */
+  methods?: readonly string[];
+  /** Retry network failures. Default true. */
+  retryNetworkErrors?: boolean;
+  /** Retry timeouts. Default false. */
+  retryTimeouts?: boolean;
+}
 
 /**
  * Options for {@link createApi}.
@@ -192,6 +231,12 @@ export interface ApiClientOptions {
   baseUrl?: string;
   /** Called after a `401` response. Receives the request path. */
   onUnauthorized?: (path: string) => void;
+  /** Interceptors that run before every request. */
+  requestInterceptors?: readonly ApiRequestInterceptor[];
+  /** Interceptors that run after the final response. */
+  responseInterceptors?: readonly ApiResponseInterceptor[];
+  /** Retry policy. The default retries nothing. */
+  retry?: RetryOptions;
 }
 
 /**
@@ -209,13 +254,41 @@ export interface ApiClient<Paths> {
   ): Promise<ApiResult<DataOf<OperationOf<Paths, P, M>>>>;
 }
 
+/**
+ * Response data of an operation, mapped from the success statuses. A status
+ * without content maps to `undefined`.
+ */
+export type DataOf<Op> = Op extends { responses: infer R }
+  ? {
+      [S in keyof R]: S extends 200 | 201 | 202 | 203 | 204 | 205 | 206 | 304
+        ? R[S] extends { content: infer C }
+          ? C extends { "application/json": infer J }
+            ? J
+            : ArrayBuffer
+          : undefined
+        : never;
+    }[keyof R]
+  : never;
+
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_RETRY_STATUSES = [408, 425, 429, 500, 502, 503, 504];
+const DEFAULT_RETRY_METHODS = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"];
 
 interface BuildUrlInput {
   pathParams?: Record<string, unknown>;
   query?: Record<string, unknown>;
   baseUrl?: string;
+}
+
+interface NormalizedRetry {
+  attempts: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+  statuses: readonly number[];
+  methods: readonly string[];
+  retryNetworkErrors: boolean;
+  retryTimeouts: boolean;
 }
 
 function buildUrl(path: string, init: BuildUrlInput, defaultBaseUrl: string): string {
@@ -245,27 +318,93 @@ function isValidTimeout(timeoutMs: number): boolean {
   );
 }
 
-function normalizeTimeout(
+function invalidTimeoutProblem(): ApiProblem {
+  return syntheticProblem(
+    0,
+    "client_invalid_timeout",
+    "Invalid timeout",
+    `timeoutMs must be an integer between 0 and ${MAX_TIMEOUT_MS}`,
+  );
+}
+
+function normalizeRetry(options: RetryOptions | undefined): NormalizedRetry {
+  const retry = options ?? {};
+  const attempts = retry.attempts ?? 1;
+  const baseDelayMs = retry.baseDelayMs ?? 100;
+  const maxDelayMs = retry.maxDelayMs ?? 30_000;
+  const statuses = retry.statuses ?? DEFAULT_RETRY_STATUSES;
+  const methods = (retry.methods ?? DEFAULT_RETRY_METHODS).map((method) =>
+    method.toUpperCase(),
+  );
+
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new TypeError("retry.attempts must be an integer of at least 1");
+  }
+  if (!Number.isInteger(baseDelayMs) || baseDelayMs < 0) {
+    throw new TypeError("retry.baseDelayMs must be a non-negative integer");
+  }
+  if (!Number.isInteger(maxDelayMs) || maxDelayMs < 0) {
+    throw new TypeError("retry.maxDelayMs must be a non-negative integer");
+  }
+  if (
+    statuses.some(
+      (status) => !Number.isInteger(status) || status < 100 || status > 599,
+    )
+  ) {
+    throw new TypeError("retry.statuses must contain HTTP status codes");
+  }
+  if (methods.some((method) => !/^[A-Z]+$/.test(method))) {
+    throw new TypeError("retry.methods must contain HTTP method names");
+  }
+
+  return {
+    attempts,
+    baseDelayMs,
+    maxDelayMs,
+    statuses,
+    methods,
+    retryNetworkErrors: retry.retryNetworkErrors ?? true,
+    retryTimeouts: retry.retryTimeouts ?? false,
+  };
+}
+
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(value);
+  if (Number.isNaN(date)) return undefined;
+  return Math.max(0, date - Date.now());
+}
+
+function retryDelay(
+  retry: NormalizedRetry,
+  attempt: number,
+  response?: Response,
+): number {
+  const retryAfter = response
+    ? parseRetryAfter(response.headers.get("retry-after"))
+    : undefined;
+  if (retryAfter !== undefined) {
+    return Math.min(retryAfter, retry.maxDelayMs);
+  }
+  return Math.min(retry.baseDelayMs * 2 ** (attempt - 1), retry.maxDelayMs);
+}
+
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function combineSignals(
+  caller: AbortSignal | undefined,
   timeoutMs: number | undefined,
-): { signal?: AbortSignal; problem?: ApiProblem } {
-  if (timeoutMs === undefined) return {};
-  if (!isValidTimeout(timeoutMs)) {
-    return {
-      problem: syntheticProblem(
-        0,
-        "client_invalid_timeout",
-        "Invalid timeout",
-        `timeoutMs must be an integer between 0 and ${MAX_TIMEOUT_MS}`,
-      ),
-    };
-  }
-  try {
-    return { signal: AbortSignal.timeout(timeoutMs) };
-  } catch {
-    return {
-      problem: syntheticProblem(0, "client_invalid_timeout", "Invalid timeout"),
-    };
-  }
+): AbortSignal | undefined {
+  const signals: AbortSignal[] = [];
+  if (caller) signals.push(caller);
+  if (timeoutMs !== undefined) signals.push(AbortSignal.timeout(timeoutMs));
+  if (signals.length === 0) return undefined;
+  if (signals.length === 1) return signals[0];
+  return AbortSignal.any(signals);
 }
 
 async function readBoundedText(response: Response, max: number): Promise<string> {
@@ -305,6 +444,8 @@ async function readBoundedText(response: Response, max: number): Promise<string>
 export function createApi<Paths>(
   options: ApiClientOptions = {},
 ): ApiClient<Paths> {
+  const retry = normalizeRetry(options.retry);
+
   async function clientFetch<
     P extends PathKey<Paths>,
     M extends MethodOf<Paths, P>,
@@ -315,9 +456,12 @@ export function createApi<Paths>(
   ): Promise<ApiResult<DataOf<OperationOf<Paths, P, M>>>> {
     const init: ApiInit<Paths, P, M> = args[0] ?? ({} as ApiInit<Paths, P, M>);
 
-    const timeout = normalizeTimeout(init.timeoutMs);
-    if (timeout.problem) {
-      return { ok: false, problem: timeout.problem, headers: new Headers() };
+    if (init.timeoutMs !== undefined && !isValidTimeout(init.timeoutMs)) {
+      return {
+        ok: false,
+        problem: invalidTimeoutProblem(),
+        headers: new Headers(),
+      };
     }
 
     const headers = new Headers(init.headers);
@@ -334,45 +478,84 @@ export function createApi<Paths>(
       }
     }
 
-    const signals: AbortSignal[] = [];
-    if (init.signal) signals.push(init.signal);
-    if (timeout.signal) signals.push(timeout.signal);
-    const signal =
-      signals.length === 0
-        ? undefined
-        : signals.length === 1
-          ? signals[0]
-          : AbortSignal.any(signals);
+    const requestContext: ApiRequestContext = {
+      path,
+      method: method.toUpperCase(),
+      url: buildUrl(path, init as BuildUrlInput, options.baseUrl ?? ""),
+      init: {
+        method: method.toUpperCase(),
+        credentials: "same-origin",
+        redirect: "error",
+        headers,
+        body,
+      },
+    };
+
+    for (const interceptor of options.requestInterceptors ?? []) {
+      const replacement = await interceptor(requestContext);
+      if (replacement) {
+        requestContext.init = { ...requestContext.init, ...replacement };
+      }
+    }
+
+    const requestMethod = String(
+      requestContext.init.method ?? requestContext.method,
+    ).toUpperCase();
+    const maxAttempts = retry.methods.includes(requestMethod)
+      ? retry.attempts
+      : 1;
 
     let response: Response;
-    try {
-      response = await globalThis.fetch(
-        buildUrl(path, init as BuildUrlInput, options.baseUrl ?? ""),
-        {
-          method: method.toUpperCase(),
-          credentials: "same-origin",
-          redirect: "error",
-          headers,
-          body,
+    for (let attempt = 1; ; attempt += 1) {
+      const signal = combineSignals(init.signal, init.timeoutMs);
+      try {
+        response = await globalThis.fetch(requestContext.url, {
+          ...requestContext.init,
           signal,
-        },
-      );
-    } catch (error) {
-      const name =
-        error instanceof DOMException || error instanceof Error
-          ? error.name
-          : "";
-      const code =
-        name === "TimeoutError"
-          ? "client_timeout"
-          : name === "AbortError"
-            ? "client_aborted"
-            : "client_network_error";
-      return {
-        ok: false,
-        problem: syntheticProblem(0, code, "Request failed"),
-        headers: new Headers(),
-      };
+        });
+      } catch (error) {
+        const name =
+          error instanceof DOMException || error instanceof Error
+            ? error.name
+            : "";
+        const code =
+          name === "TimeoutError"
+            ? "client_timeout"
+            : name === "AbortError"
+              ? "client_aborted"
+              : "client_network_error";
+        const retryable =
+          code === "client_timeout"
+            ? retry.retryTimeouts
+            : code === "client_network_error"
+              ? retry.retryNetworkErrors
+              : false;
+        if (attempt >= maxAttempts || !retryable) {
+          return {
+            ok: false,
+            problem: syntheticProblem(0, code, "Request failed"),
+            headers: new Headers(),
+          };
+        }
+        await sleep(retryDelay(retry, attempt));
+        continue;
+      }
+
+      if (attempt < maxAttempts && retry.statuses.includes(response.status)) {
+        const delay = retryDelay(retry, attempt, response);
+        await response.body?.cancel().catch(() => {});
+        await sleep(delay);
+        continue;
+      }
+      break;
+    }
+
+    for (const interceptor of options.responseInterceptors ?? []) {
+      const replacement = await interceptor({
+        request: requestContext,
+        response,
+      });
+      if (replacement) response = replacement;
     }
 
     if (response.status === 401 && options.onUnauthorized) {
@@ -410,7 +593,7 @@ export function createApi<Paths>(
       if (
         response.status === 204 ||
         response.status === 304 ||
-        method === "head"
+        requestMethod === "HEAD"
       ) {
         return {
           ok: true,
