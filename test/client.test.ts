@@ -60,6 +60,36 @@ describe("request shaping", () => {
     expect(lastCall().url).toBe("/v1/items?page=2");
   });
 
+  it("merges default headers and lets a per-call header win", async () => {
+    const api = createApi<TestPaths>({
+      baseUrl: "https://api.example.test",
+      defaultHeaders: {
+        "x-api-key": "default-key",
+        "accept-language": "cs-CZ",
+      },
+    });
+    fetchMock.mockResolvedValue(jsonResponse(200, { status: "ok" }));
+    await api.fetch("/v1/health", "get", {
+      headers: { "X-Api-Key": "call-key" },
+    });
+    const headers = new Headers(lastCall().init.headers);
+    expect(headers.get("x-api-key")).toBe("call-key");
+    expect(headers.get("accept-language")).toBe("cs-CZ");
+  });
+
+  it("binds an endpoint to one path and method", async () => {
+    const api = createApi<TestPaths>({ baseUrl: "https://api.example.test" });
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, { id: "1", name: "Widget", price_cents: 100 }),
+    );
+    const item = api.endpoint("/v1/items/{id}", "get");
+    expect(item.path).toBe("/v1/items/{id}");
+    expect(item.method).toBe("get");
+    const result = await item.fetch({ pathParams: { id: "a b" } });
+    expect(result.ok).toBe(true);
+    expect(lastCall().url).toBe("https://api.example.test/v1/items/a%20b");
+  });
+
   it("serializes a JSON body and sets the default content type", async () => {
     const api = createApi<TestPaths>();
     fetchMock.mockResolvedValue(

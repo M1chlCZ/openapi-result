@@ -229,6 +229,8 @@ export interface RetryOptions {
 export interface ApiClientOptions {
   /** Prefix for every request URL. A per-call `baseUrl` wins over this value. */
   baseUrl?: string;
+  /** Headers sent with every request. A per-call header wins on a name clash. */
+  defaultHeaders?: HeadersInit;
   /** Called after a `401` response. Receives the request path. */
   onUnauthorized?: (path: string) => void;
   /** Interceptors that run before every request. */
@@ -250,6 +252,34 @@ export interface ApiClient<Paths> {
   fetch<P extends PathKey<Paths>, M extends MethodOf<Paths, P>>(
     path: P,
     method: M,
+    ...args: ApiArgs<Paths, P, M>
+  ): Promise<ApiResult<DataOf<OperationOf<Paths, P, M>>>>;
+
+  /**
+   * Returns a reusable handle for one path and method. The handle keeps the
+   * operation types and calls {@link fetch} with the same result contract.
+   */
+  endpoint<P extends PathKey<Paths>, M extends MethodOf<Paths, P>>(
+    path: P,
+    method: M,
+  ): ApiEndpoint<Paths, P, M>;
+}
+
+/**
+ * Reusable handle for one operation. It carries no state; every call resolves
+ * the same path and method against the client configuration.
+ */
+export interface ApiEndpoint<
+  Paths,
+  P extends PathKey<Paths>,
+  M extends MethodOf<Paths, P>,
+> {
+  /** Path of the endpoint. */
+  readonly path: P;
+  /** Lower-case HTTP method of the endpoint. */
+  readonly method: M;
+  /** Calls the endpoint with the operation init. */
+  fetch(
     ...args: ApiArgs<Paths, P, M>
   ): Promise<ApiResult<DataOf<OperationOf<Paths, P, M>>>>;
 }
@@ -464,7 +494,10 @@ export function createApi<Paths>(
       };
     }
 
-    const headers = new Headers(init.headers);
+    const headers = new Headers(options.defaultHeaders);
+    for (const [name, value] of new Headers(init.headers)) {
+      headers.set(name, value);
+    }
     let body: BodyInit | undefined;
     const declaredBody = (init as { body?: unknown }).body;
     if (declaredBody !== undefined) {
@@ -640,5 +673,16 @@ export function createApi<Paths>(
     }
   }
 
-  return { fetch: clientFetch };
+  function endpoint<
+    P extends PathKey<Paths>,
+    M extends MethodOf<Paths, P>,
+  >(path: P, method: M): ApiEndpoint<Paths, P, M> {
+    const bound = (
+      ...args: ApiArgs<Paths, P, M>
+    ): Promise<ApiResult<DataOf<OperationOf<Paths, P, M>>>> =>
+      clientFetch(path, method, ...args);
+    return { path, method, fetch: bound };
+  }
+
+  return { fetch: clientFetch, endpoint };
 }

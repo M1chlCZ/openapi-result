@@ -1,7 +1,8 @@
 # openapi-result
 
-A typed OpenAPI client with a Result union and bounded RFC 7807 problem
-normalization. It has no runtime dependencies.
+A typed OpenAPI client with a Result union, reusable endpoint handles, default
+headers and bounded RFC 7807 problem normalization. It has no runtime
+dependencies.
 
 The client turns every HTTP failure, timeout, abort and network error into a
 return value. Invalid caller input, such as a circular JSON body, can still
@@ -130,6 +131,40 @@ problem carries the HTTP status.
 - A caller `signal` and the timeout signal combine with `AbortSignal.any`.
 - A 401 response calls `onUnauthorized(path)`.
 - A timeout value must be an integer from 0 to 2147483647.
+
+### Default headers
+
+`defaultHeaders` adds headers to every request. A per-call header with the
+same name wins, so a token refreshed per call can override a static default:
+
+```ts
+const api = createApi<paths>({
+  baseUrl: "https://api.example.test",
+  defaultHeaders: {
+    "accept-language": "cs-CZ",
+    "x-client": "admin",
+  },
+});
+```
+
+Header names are matched case-insensitively, like `Headers`.
+
+### Endpoint handles
+
+`endpoint(path, method)` returns a reusable handle with the same path,
+parameters and result type as the operation. It carries no state and is safe
+to keep for the lifetime of the client:
+
+```ts
+const item = api.endpoint("/v1/items/{id}", "get");
+const result = await item.fetch({ pathParams: { id: "item-1" } });
+
+const createItem = api.endpoint("/v1/items", "post");
+await createItem.fetch({
+  body: { name: "Bolt", price_cents: 1290 },
+  headers: { "x-api-key": "secret" },
+});
+```
 
 ## Interceptors
 
